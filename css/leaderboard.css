@@ -238,6 +238,17 @@
   border-color: var(--color-text-accent);
 }
 
+/* Next incomplete puzzle (completion modal) */
+.next-incomplete-section {
+  margin-top: 16px;
+  text-align: center;
+  flex-shrink: 0;
+}
+
+.next-incomplete-section .share-button {
+  margin-top: 0;
+}
+
 .empty-leaderboard {
   text-align: center;
   padding: 40px 20px;

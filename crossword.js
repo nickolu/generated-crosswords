@@ -582,6 +582,23 @@ class CrosswordPuzzle {
       shareLeaderboardBtn.addEventListener('click', () => this.shareLeaderboard());
     }
 
+    const nextIncompleteBtn = document.getElementById('nextIncompleteBtn');
+    if (nextIncompleteBtn) {
+      nextIncompleteBtn.addEventListener('click', () => {
+        const target = nextIncompleteBtn.dataset.puzzle;
+        if (target) {
+          window.location.href = `mini?puzzle=${encodeURIComponent(target)}`;
+        }
+      });
+    }
+
+    const allCompleteArchiveBtn = document.getElementById('allCompleteArchiveBtn');
+    if (allCompleteArchiveBtn) {
+      allCompleteArchiveBtn.addEventListener('click', () => {
+        window.location.href = 'mini-archive';
+      });
+    }
+
     // Auto-pause when browser tab loses focus (but not if puzzle is completed)
     // Store reference to the visibilitychange handler so we can remove it later
     if (this.visibilityChangeHandler) {
@@ -2516,6 +2533,10 @@ class CrosswordPuzzle {
         this.loadStreak();
       }
 
+      // Offer a jump to the next incomplete puzzle (only for this completion modal)
+      const requestId = CrosswordPuzzle.bumpNextIncompleteRequestId();
+      this.updateNextIncompletePuzzleButton(requestId);
+
       // Reset header after 3 seconds
       setTimeout(() => {
         if (leaderboardHeader) {
@@ -2565,6 +2586,19 @@ class CrosswordPuzzle {
     if (modal) {
       modal.style.display = 'none';
       modal.style.animation = '';
+    }
+    // Invalidate any pending next-incomplete lookup for this modal
+    CrosswordPuzzle.bumpNextIncompleteRequestId();
+    this.hideNextIncompletePuzzleSection();
+  }
+
+  /**
+   * Hide the "next incomplete puzzle" section of the leaderboard modal.
+   */
+  hideNextIncompletePuzzleSection() {
+    const section = document.getElementById('nextIncompleteSection');
+    if (section) {
+      section.style.display = 'none';
     }
   }
 
@@ -3238,6 +3272,197 @@ class CrosswordPuzzle {
       this.selectClue(allClues[nextIndex]);
     }
   }
+
+  // ---------------------------------------------------------------------------
+  // Next incomplete puzzle (completion modal)
+  // ---------------------------------------------------------------------------
+
+  /**
+   * Advance and return the shared request counter for the next-incomplete lookup.
+   * Shared across puzzle instances so that loading another puzzle (which creates a
+   * new instance) also invalidates a lookup started by the previous one.
+   * @returns {number}
+   */
+  static bumpNextIncompleteRequestId() {
+    CrosswordPuzzle.nextIncompleteRequestCounter =
+      (CrosswordPuzzle.nextIncompleteRequestCounter || 0) + 1;
+    return CrosswordPuzzle.nextIncompleteRequestCounter;
+  }
+
+  /**
+   * Format a Date as a local YYYY-MM-DD string.
+   * @param {Date} date
+   * @returns {string}
+   */
+  formatLocalDate(date) {
+    const year = date.getFullYear();
+    const month = String(date.getMonth() + 1).padStart(2, '0');
+    const day = String(date.getDate()).padStart(2, '0');
+    return `${year}-${month}-${day}`;
+  }
+
+  /**
+   * Publication date (YYYY-MM-DD, from the filename) of the puzzle being played.
+   * @returns {string|null}
+   */
+  getCurrentPublicationDate() {
+    if (this.puzzle && this.puzzle.publicationDate) {
+      return this.puzzle.publicationDate;
+    }
+    const puzzleParam = new URLSearchParams(window.location.search).get('puzzle');
+    const match = puzzleParam && puzzleParam.match(/(\d{4}-\d{2}-\d{2})/);
+    return match ? match[1] : null;
+  }
+
+  /**
+   * Display date (publication date + year offset) used as the leaderboard key.
+   * Same calculation as CrosswordLoader.calculateDisplayDate / archive.js.
+   * @param {string} publicationDate - YYYY-MM-DD
+   * @param {number} yearOffset
+   * @returns {string} - YYYY-MM-DD
+   */
+  calculateLeaderboardDate(publicationDate, yearOffset) {
+    const pubDate = new Date(publicationDate);
+    const displayDate = new Date(pubDate.setFullYear(pubDate.getFullYear() + yearOffset));
+    return displayDate.toISOString().split('T')[0];
+  }
+
+  /**
+   * Load the list of playable puzzles and which of them this user has completed.
+   * Uses the same sources as the archive page: mini/crossword-jsons for the puzzle
+   * list (puzzles newer than today minus the year offset are not yet playable) and
+   * mini/statistics/all-leaderboards for completions, keyed by display date.
+   * @returns {Promise<{puzzles: Array<{filename: string, publicationDate: string}>, completed: Set<string>}>}
+   */
+  async loadPuzzleCompletionStatus() {
+    const yearOffset =
+      this.puzzle && Number.isFinite(this.puzzle.yearOffset) ? this.puzzle.yearOffset : 11;
+
+    const [filesResponse, leaderboardsResponse] = await Promise.all([
+      fetch('mini/crossword-jsons', { method: 'GET', mode: 'cors', cache: 'no-cache' }),
+      fetch('mini/statistics/all-leaderboards', { method: 'GET', mode: 'cors', cache: 'no-cache' }),
+    ]);
+
+    if (!filesResponse.ok) {
+      throw new Error(`Failed to fetch puzzle list: ${filesResponse.status}`);
+    }
+    if (!leaderboardsResponse.ok) {
+      throw new Error(`Failed to fetch leaderboards: ${leaderboardsResponse.status}`);
+    }
+
+    const filesData = await filesResponse.json();
+    const allLeaderboards = await leaderboardsResponse.json();
+
+    // Latest playable publication date: today minus the year offset (local time, as in archive.js)
+    const now = new Date();
+    const latestPlayable = this.formatLocalDate(
+      new Date(now.getFullYear() - yearOffset, now.getMonth(), now.getDate())
+    );
+
+    const puzzles = [];
+    for (const filename of filesData.files || []) {
+      const match = filename.match(/(\d{4}-\d{2}-\d{2})\.json$/);
+      if (!match) continue;
+      const publicationDate = match[1];
+      if (publicationDate > latestPlayable) continue; // not released yet
+      puzzles.push({ filename, publicationDate });
+    }
+    puzzles.sort((a, b) =>
+      a.publicationDate < b.publicationDate ? -1 : a.publicationDate > b.publicationDate ? 1 : 0
+    );
+
+    const completed = new Set();
+    for (const puzzle of puzzles) {
+      const displayDate = this.calculateLeaderboardDate(puzzle.publicationDate, yearOffset);
+      const leaderboard = allLeaderboards ? allLeaderboards[displayDate] : null;
+      if (!leaderboard || !this.userName) continue;
+      let userTime = leaderboard[this.userName];
+      if (typeof userTime === 'object' && userTime !== null && !Array.isArray(userTime)) {
+        userTime = userTime.time;
+      }
+      userTime = parseInt(userTime, 10);
+      if (!isNaN(userTime) && userTime > 0) {
+        completed.add(puzzle.publicationDate);
+      }
+    }
+
+    return { puzzles, completed };
+  }
+
+  /**
+   * Choose the next incomplete puzzle.
+   * "Next" = the nearest older puzzle that the user has not completed; if there is
+   * none older, the nearest newer incomplete puzzle. The current puzzle is never
+   * chosen. Returns null when every (other) playable puzzle is complete.
+   * @param {Array<{filename: string, publicationDate: string}>} puzzles - sorted ascending
+   * @param {Set<string>} completed - publication dates completed by the user
+   * @param {string|null} currentPublicationDate
+   * @returns {{filename: string, publicationDate: string}|null}
+   */
+  selectNextIncompletePuzzle(puzzles, completed, currentPublicationDate) {
+    const incomplete = puzzles.filter(
+      p => p.publicationDate !== currentPublicationDate && !completed.has(p.publicationDate)
+    );
+    if (incomplete.length === 0) {
+      return null;
+    }
+
+    if (currentPublicationDate) {
+      // Nearest older = largest publication date strictly before the current one
+      for (let i = incomplete.length - 1; i >= 0; i--) {
+        if (incomplete[i].publicationDate < currentPublicationDate) {
+          return incomplete[i];
+        }
+      }
+    }
+
+    // Fallback: nearest newer incomplete puzzle (or the oldest, if current is unknown)
+    return incomplete[0];
+  }
+
+  /**
+   * Show the "Next Incomplete Puzzle" button in the completion modal, or an archive
+   * link when every puzzle is complete. Hidden when the user has no name or the
+   * data can't be loaded.
+   */
+  async updateNextIncompletePuzzleButton(requestId) {
+    const section = document.getElementById('nextIncompleteSection');
+    const nextBtn = document.getElementById('nextIncompleteBtn');
+    const archiveBtn = document.getElementById('allCompleteArchiveBtn');
+    if (!section || !nextBtn || !archiveBtn) return;
+
+    this.hideNextIncompletePuzzleSection();
+    if (!this.isCompleted || !this.userName) return;
+
+    try {
+      const { puzzles, completed } = await this.loadPuzzleCompletionStatus();
+      if (puzzles.length === 0) return;
+
+      // The modal may have been closed (or reopened as the plain leaderboard) while loading
+      if (requestId !== CrosswordPuzzle.nextIncompleteRequestCounter) return;
+
+      const target = this.selectNextIncompletePuzzle(
+        puzzles,
+        completed,
+        this.getCurrentPublicationDate()
+      );
+
+      if (target) {
+        nextBtn.dataset.puzzle = target.filename;
+        nextBtn.title = `Go to the puzzle from ${target.publicationDate}`;
+        nextBtn.style.display = '';
+        archiveBtn.style.display = 'none';
+      } else {
+        delete nextBtn.dataset.puzzle;
+        nextBtn.style.display = 'none';
+        archiveBtn.style.display = '';
+      }
+      section.style.display = 'block';
+    } catch (error) {
+      console.warn('Could not determine next incomplete puzzle:', error);
+      this.hideNextIncompletePuzzleSection();
+    }
+  }
 }
 
 /**
@@ -3307,6 +3532,11 @@ class CrosswordLoader {
     const leaderboardModal = document.getElementById('leaderboardModal');
     if (leaderboardModal) {
       leaderboardModal.style.display = 'none';
+    }
+    CrosswordPuzzle.bumpNextIncompleteRequestId();
+    const nextIncompleteSection = document.getElementById('nextIncompleteSection');
+    if (nextIncompleteSection) {
+      nextIncompleteSection.style.display = 'none';
     }
 
     // Reset timer displays
@@ -3564,6 +3794,8 @@ class CrosswordLoader {
       const puzzleData = await response.json();
       this.puzzle = puzzleData.body[0];
       this.puzzle.date = displayDate;
+      this.puzzle.publicationDate = publicationDate; // Original publication date (from filename)
+      this.puzzle.yearOffset = this.yearOffset;
       this.currentPuzzleDate = publicationDate; // Store the original publication date
 
       // Update navigation buttons
